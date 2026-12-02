@@ -543,6 +543,7 @@ export default function App() {
                       lockout={state.lockout}
                       currentPrice={currentPrice}
                       timeframe={timeframe}
+                      candlesTimeframe={state.timeframe}
                       onChangeTimeframe={handleChangeTimeframe}
                       voiceEnabled={voiceEnabled}
                       onToggleVoice={handleToggleVoice}

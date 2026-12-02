@@ -9,9 +9,14 @@ import {
   createChart,
   createSeriesMarkers,
   type IChartApi,
+  type IPriceLine,
+  type ISeriesApi,
+  type ISeriesMarkersPluginApi,
+  type LogicalRange,
+  type Time,
   type UTCTimestamp,
 } from 'lightweight-charts';
-import { Volume2, VolumeX } from 'lucide-react';
+import { RotateCcw, Volume2, VolumeX } from 'lucide-react';
 import type {
   BcbData,
   Candle5m,
@@ -35,6 +40,7 @@ interface WdoChartPanelProps {
   lockout: LockoutStatus;
   currentPrice: number;
   timeframe: Timeframe;
+  candlesTimeframe: Timeframe;
   onChangeTimeframe: (tf: Timeframe) => void;
   voiceEnabled: boolean;
   onToggleVoice: () => void;
@@ -53,6 +59,10 @@ interface OverlayToggles {
 
 const TIMEFRAMES: Timeframe[] = ['M1', 'M5', 'M15', 'H1', 'H4', 'D1'];
 
+// Persist user's custom zoom & horizontal scroll position across live updates and tab switches
+const persistedRangesByTf: Partial<Record<Timeframe, LogicalRange>> = {};
+const fittedTimeframes = new Set<Timeframe>();
+
 export function WdoChartPanel({
   candles,
   technicals,
@@ -64,6 +74,7 @@ export function WdoChartPanel({
   lockout,
   currentPrice,
   timeframe,
+  candlesTimeframe,
   onChangeTimeframe,
   voiceEnabled,
   onToggleVoice,
@@ -71,6 +82,25 @@ export function WdoChartPanel({
 }: WdoChartPanelProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
+  const candleSeriesRef = useRef<ISeriesApi<'Candlestick', Time> | null>(null);
+  const markersPluginRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
+  const priceLinesRef = useRef<IPriceLine[]>([]);
+
+  const bbUpperRef = useRef<ISeriesApi<'Line', Time> | null>(null);
+  const bbLowerRef = useRef<ISeriesApi<'Line', Time> | null>(null);
+  const mm9Ref = useRef<ISeriesApi<'Line', Time> | null>(null);
+  const mm81Ref = useRef<ISeriesApi<'Line', Time> | null>(null);
+  const vwapRef = useRef<ISeriesApi<'Line', Time> | null>(null);
+
+  const macdHistRef = useRef<ISeriesApi<'Histogram', Time> | null>(null);
+  const macdLineRef = useRef<ISeriesApi<'Line', Time> | null>(null);
+  const macdSignalRef = useRef<ISeriesApi<'Line', Time> | null>(null);
+
+  const stochKRef = useRef<ISeriesApi<'Line', Time> | null>(null);
+  const stochDRef = useRef<ISeriesApi<'Line', Time> | null>(null);
+
+  const activeCandlesTfRef = useRef<Timeframe>(candlesTimeframe);
+  const isRestoringRangeRef = useRef<boolean>(true);
 
   // Clean defaults on initial load: only key levels (±1σ/±1.5σ, Extremos, Preço Justo)
   const [overlays, setOverlays] = useState<OverlayToggles>({
@@ -90,14 +120,33 @@ export function WdoChartPanel({
     setOverlays((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
+  const handleResetZoom = () => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    isRestoringRangeRef.current = true;
+    chart.timeScale().fitContent();
+    const fitted = chart.timeScale().getVisibleLogicalRange();
+    if (fitted) {
+      persistedRangesByTf[activeCandlesTfRef.current] = fitted;
+    }
+    fittedTimeframes.add(activeCandlesTfRef.current);
+    requestAnimationFrame(() => {
+      isRestoringRangeRef.current = false;
+    });
+  };
+
+  // Effect 1: Create chart & series once (only recreates when sub-pane layout changes)
   useEffect(() => {
     const el = containerRef.current;
-    if (!el || candles.length === 0) return;
+    if (!el) return;
 
+    isRestoringRangeRef.current = true;
     if (chartRef.current) {
       chartRef.current.remove();
       chartRef.current = null;
     }
+    priceLinesRef.current = [];
+    markersPluginRef.current = null;
 
     const totalHeight = showMacd && showStoch ? 540 : showMacd || showStoch ? 520 : 500;
 
@@ -127,14 +176,11 @@ export function WdoChartPanel({
         borderColor: '#232B3B',
         timeVisible: true,
         secondsVisible: false,
+        rightOffset: 5,
       },
     });
 
     chartRef.current = chart;
-
-    // Pane 0: Main Candlesticks with colored trigger candles
-    const triggerMap = new Map<number, 'COMPRA' | 'VENDA'>();
-    technicals.triggerCandles.forEach((tc) => triggerMap.set(tc.time, tc.side));
 
     const candleSeries = chart.addSeries(
       CandlestickSeries,
@@ -147,6 +193,157 @@ export function WdoChartPanel({
       },
       0
     );
+    candleSeriesRef.current = candleSeries;
+    markersPluginRef.current = createSeriesMarkers(candleSeries, []);
+
+    bbUpperRef.current = chart.addSeries(
+      LineSeries,
+      { color: 'rgba(56, 189, 248, 0.55)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false },
+      0
+    );
+    bbLowerRef.current = chart.addSeries(
+      LineSeries,
+      { color: 'rgba(56, 189, 248, 0.55)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false },
+      0
+    );
+    mm9Ref.current = chart.addSeries(
+      LineSeries,
+      { color: '#FBBF24', lineWidth: 1, priceLineVisible: false, lastValueVisible: false },
+      0
+    );
+    mm81Ref.current = chart.addSeries(
+      LineSeries,
+      { color: '#818CF8', lineWidth: 2, priceLineVisible: false, lastValueVisible: false },
+      0
+    );
+    vwapRef.current = chart.addSeries(
+      LineSeries,
+      { color: '#E879F9', lineWidth: 2, priceLineVisible: false, lastValueVisible: false },
+      0
+    );
+
+    let nextPaneIdx = 1;
+    let macdPaneIdx: number | null = null;
+    let stochPaneIdx: number | null = null;
+
+    if (showMacd) {
+      macdPaneIdx = nextPaneIdx++;
+      macdHistRef.current = chart.addSeries(
+        HistogramSeries,
+        { priceLineVisible: false, lastValueVisible: false },
+        macdPaneIdx
+      );
+      macdLineRef.current = chart.addSeries(
+        LineSeries,
+        { color: '#38BDF8', lineWidth: 1, priceLineVisible: false },
+        macdPaneIdx
+      );
+      macdSignalRef.current = chart.addSeries(
+        LineSeries,
+        { color: '#F59E0B', lineWidth: 1, priceLineVisible: false },
+        macdPaneIdx
+      );
+    } else {
+      macdHistRef.current = null;
+      macdLineRef.current = null;
+      macdSignalRef.current = null;
+    }
+
+    if (showStoch) {
+      stochPaneIdx = nextPaneIdx++;
+      const stochK = chart.addSeries(
+        LineSeries,
+        { color: '#22D3EE', lineWidth: 1, priceLineVisible: false },
+        stochPaneIdx
+      );
+      const stochD = chart.addSeries(
+        LineSeries,
+        { color: '#FB7185', lineWidth: 1, priceLineVisible: false },
+        stochPaneIdx
+      );
+      stochK.createPriceLine({
+        price: 80,
+        color: 'rgba(239,68,68,0.4)',
+        lineWidth: 1,
+        lineStyle: LineStyle.Dashed,
+        axisLabelVisible: false,
+        title: '80',
+      });
+      stochK.createPriceLine({
+        price: 20,
+        color: 'rgba(16,185,129,0.4)',
+        lineWidth: 1,
+        lineStyle: LineStyle.Dashed,
+        axisLabelVisible: false,
+        title: '20',
+      });
+      stochKRef.current = stochK;
+      stochDRef.current = stochD;
+    } else {
+      stochKRef.current = null;
+      stochDRef.current = null;
+    }
+
+    const panes = chart.panes();
+    if (showMacd && showStoch) {
+      if (panes[0]) panes[0].setHeight(330);
+      if (macdPaneIdx !== null && panes[macdPaneIdx]) panes[macdPaneIdx].setHeight(105);
+      if (stochPaneIdx !== null && panes[stochPaneIdx]) panes[stochPaneIdx].setHeight(105);
+    } else if (showMacd || showStoch) {
+      if (panes[0]) panes[0].setHeight(395);
+      if (panes[1]) panes[1].setHeight(125);
+    } else {
+      if (panes[0]) panes[0].setHeight(500);
+    }
+
+    chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+      if (!isRestoringRangeRef.current && range) {
+        persistedRangesByTf[activeCandlesTfRef.current] = range;
+      }
+    });
+
+    const resizeObserver = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        if (chartRef.current && entry.contentRect.width > 0) {
+          chartRef.current.applyOptions({ width: entry.contentRect.width });
+        }
+      }
+    });
+    resizeObserver.observe(el);
+
+    return () => {
+      resizeObserver.disconnect();
+      if (chartRef.current) {
+        chartRef.current.remove();
+        chartRef.current = null;
+      }
+      candleSeriesRef.current = null;
+      markersPluginRef.current = null;
+      priceLinesRef.current = [];
+      bbUpperRef.current = null;
+      bbLowerRef.current = null;
+      mm9Ref.current = null;
+      mm81Ref.current = null;
+      vwapRef.current = null;
+      macdHistRef.current = null;
+      macdLineRef.current = null;
+      macdSignalRef.current = null;
+      stochKRef.current = null;
+      stochDRef.current = null;
+    };
+  }, [showMacd, showStoch]);
+
+  // Effect 2: Update candles, overlays, and price lines in place while preserving user zoom & scroll
+  useEffect(() => {
+    const chart = chartRef.current;
+    const candleSeries = candleSeriesRef.current;
+    if (!chart || !candleSeries || candles.length === 0) return;
+
+    isRestoringRangeRef.current = true;
+    activeCandlesTfRef.current = candlesTimeframe;
+
+    const triggerMap = new Map<number, 'COMPRA' | 'VENDA'>();
+    technicals.triggerCandles.forEach((tc) => triggerMap.set(tc.time, tc.side));
 
     candleSeries.setData(
       candles.map((c) => {
@@ -185,9 +382,8 @@ export function WdoChartPanel({
       })
     );
 
-    if (technicals.reversalMarkers.length > 0) {
-      createSeriesMarkers(
-        candleSeries,
+    if (markersPluginRef.current) {
+      markersPluginRef.current.setMarkers(
         technicals.reversalMarkers.map((m) => ({
           time: m.time as UTCTimestamp,
           position: m.position,
@@ -198,6 +394,11 @@ export function WdoChartPanel({
       );
     }
 
+    for (const pl of priceLinesRef.current) {
+      candleSeries.removePriceLine(pl);
+    }
+    priceLinesRef.current = [];
+
     const addLevelLine = (
       price: number,
       title: string,
@@ -206,7 +407,7 @@ export function WdoChartPanel({
       lineWidth: 1 | 2 = 1
     ) => {
       if (!Number.isFinite(price) || price <= 0) return;
-      candleSeries.createPriceLine({
+      const line = candleSeries.createPriceLine({
         price,
         color,
         lineWidth,
@@ -214,6 +415,7 @@ export function WdoChartPanel({
         axisLabelVisible: true,
         title,
       });
+      priceLinesRef.current.push(line);
     };
 
     // Key Reference: Fair Value always shown
@@ -227,15 +429,19 @@ export function WdoChartPanel({
     }
 
     if (overlays.extremos) {
+      addLevelLine(extremos.extremo3Alta, 'Extremo 3 Alta', '#F43F5E', LineStyle.Dotted, 1);
       addLevelLine(extremos.extremo2Alta, 'Extremo 2 Alta', '#FB7185', LineStyle.Dotted, 1);
       addLevelLine(extremos.extremo1Alta, 'Extremo 1 (Máx D-1)', '#FDA4AF', LineStyle.Dotted, 1);
       addLevelLine(extremos.extremo1Baixa, 'Extremo 1 (Mín D-1)', '#6EE7B7', LineStyle.Dotted, 1);
       addLevelLine(extremos.extremo2Baixa, 'Extremo 2 Baixa', '#34D399', LineStyle.Dotted, 1);
+      addLevelLine(extremos.extremo3Baixa, 'Extremo 3 Baixa', '#10B981', LineStyle.Dotted, 1);
     }
 
     if (overlays.vtcTravas) {
       addLevelLine(vtc.trava0Alta, 'VTC Trava0 Alta', '#F43F5E', LineStyle.LargeDashed, 1);
+      addLevelLine(vtc.trava0Baixa, 'VTC Trava0 Baixa', '#FB7185', LineStyle.LargeDashed, 1);
       addLevelLine(vtc.trava1Alta, 'VTC Trava1 Alta', '#2DD4BF', LineStyle.LargeDashed, 1);
+      addLevelLine(vtc.trava1Baixa, 'VTC Trava1 Baixa', '#14B8A6', LineStyle.LargeDashed, 1);
     }
 
     if (overlays.fiboDollar && technicals.fibo.active) {
@@ -259,156 +465,74 @@ export function WdoChartPanel({
       addLevelLine(f.level100, 'Fibo 100% Origem (M1)', '#94A3B8', LineStyle.Dotted, 1);
     }
 
-    if (overlays.bollinger) {
-      const bbUpper = chart.addSeries(
-        LineSeries,
-        { color: 'rgba(56, 189, 248, 0.55)', lineWidth: 1, priceLineVisible: false },
-        0
-      );
-      const bbLower = chart.addSeries(
-        LineSeries,
-        { color: 'rgba(56, 189, 248, 0.55)', lineWidth: 1, priceLineVisible: false },
-        0
-      );
-      bbUpper.setData(
-        technicals.bollingerUpper.map((p) => ({ time: p.time as UTCTimestamp, value: p.value }))
-      );
-      bbLower.setData(
-        technicals.bollingerLower.map((p) => ({ time: p.time as UTCTimestamp, value: p.value }))
-      );
-    }
-
-    if (overlays.movingAvgs) {
-      const mm9Series = chart.addSeries(
-        LineSeries,
-        { color: '#FBBF24', lineWidth: 1, priceLineVisible: false },
-        0
-      );
-      const mm81Series = chart.addSeries(
-        LineSeries,
-        { color: '#818CF8', lineWidth: 2, priceLineVisible: false },
-        0
-      );
-      mm9Series.setData(technicals.mm9.map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
-      mm81Series.setData(technicals.mm81.map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
-    }
-
-    if (overlays.vwap) {
-      const vwapSeries = chart.addSeries(
-        LineSeries,
-        { color: '#E879F9', lineWidth: 2, priceLineVisible: false },
-        0
-      );
-      vwapSeries.setData(
-        technicals.vwapDaily.map((p) => ({ time: p.time as UTCTimestamp, value: p.value }))
-      );
-    }
-
-    // Dynamic Sub-Panes (MACD & Stochastic can each be hidden independently)
-    let nextPaneIdx = 1;
-    let macdPaneIdx: number | null = null;
-    let stochPaneIdx: number | null = null;
+    bbUpperRef.current?.setData(
+      overlays.bollinger
+        ? technicals.bollingerUpper.map((p) => ({ time: p.time as UTCTimestamp, value: p.value }))
+        : []
+    );
+    bbLowerRef.current?.setData(
+      overlays.bollinger
+        ? technicals.bollingerLower.map((p) => ({ time: p.time as UTCTimestamp, value: p.value }))
+        : []
+    );
+    mm9Ref.current?.setData(
+      overlays.movingAvgs
+        ? technicals.mm9.map((p) => ({ time: p.time as UTCTimestamp, value: p.value }))
+        : []
+    );
+    mm81Ref.current?.setData(
+      overlays.movingAvgs
+        ? technicals.mm81.map((p) => ({ time: p.time as UTCTimestamp, value: p.value }))
+        : []
+    );
+    vwapRef.current?.setData(
+      overlays.vwap
+        ? technicals.vwapDaily.map((p) => ({ time: p.time as UTCTimestamp, value: p.value }))
+        : []
+    );
 
     if (showMacd) {
-      macdPaneIdx = nextPaneIdx++;
-      const macdHist = chart.addSeries(
-        HistogramSeries,
-        { priceLineVisible: false, lastValueVisible: false },
-        macdPaneIdx
-      );
-      const macdLineSeries = chart.addSeries(
-        LineSeries,
-        { color: '#38BDF8', lineWidth: 1, priceLineVisible: false },
-        macdPaneIdx
-      );
-      const macdSignalSeries = chart.addSeries(
-        LineSeries,
-        { color: '#F59E0B', lineWidth: 1, priceLineVisible: false },
-        macdPaneIdx
-      );
-
-      macdHist.setData(
+      macdHistRef.current?.setData(
         technicals.macd.map((m) => ({
           time: m.time as UTCTimestamp,
           value: m.histogram,
           color: m.histogram >= 0 ? 'rgba(16, 185, 129, 0.65)' : 'rgba(239, 68, 68, 0.65)',
         }))
       );
-      macdLineSeries.setData(
+      macdLineRef.current?.setData(
         technicals.macd.map((m) => ({ time: m.time as UTCTimestamp, value: m.macd }))
       );
-      macdSignalSeries.setData(
+      macdSignalRef.current?.setData(
         technicals.macd.map((m) => ({ time: m.time as UTCTimestamp, value: m.signal }))
       );
     }
 
     if (showStoch) {
-      stochPaneIdx = nextPaneIdx++;
-      const stochKSeries = chart.addSeries(
-        LineSeries,
-        { color: '#22D3EE', lineWidth: 1, priceLineVisible: false },
-        stochPaneIdx
-      );
-      const stochDSeries = chart.addSeries(
-        LineSeries,
-        { color: '#FB7185', lineWidth: 1, priceLineVisible: false },
-        stochPaneIdx
-      );
-      stochKSeries.setData(
+      stochKRef.current?.setData(
         technicals.stochastic.map((s) => ({ time: s.time as UTCTimestamp, value: s.k }))
       );
-      stochDSeries.setData(
+      stochDRef.current?.setData(
         technicals.stochastic.map((s) => ({ time: s.time as UTCTimestamp, value: s.d }))
       );
-      stochKSeries.createPriceLine({
-        price: 80,
-        color: 'rgba(239,68,68,0.4)',
-        lineWidth: 1,
-        lineStyle: LineStyle.Dashed,
-        axisLabelVisible: false,
-        title: '80',
-      });
-      stochKSeries.createPriceLine({
-        price: 20,
-        color: 'rgba(16,185,129,0.4)',
-        lineWidth: 1,
-        lineStyle: LineStyle.Dashed,
-        axisLabelVisible: false,
-        title: '20',
-      });
     }
 
-    const panes = chart.panes();
-    if (showMacd && showStoch) {
-      if (panes[0]) panes[0].setHeight(330);
-      if (macdPaneIdx !== null && panes[macdPaneIdx]) panes[macdPaneIdx].setHeight(105);
-      if (stochPaneIdx !== null && panes[stochPaneIdx]) panes[stochPaneIdx].setHeight(105);
-    } else if (showMacd || showStoch) {
-      if (panes[0]) panes[0].setHeight(395);
-      if (panes[1]) panes[1].setHeight(125);
+    const savedRange = persistedRangesByTf[candlesTimeframe];
+    if (!fittedTimeframes.has(candlesTimeframe) || !savedRange) {
+      chart.timeScale().fitContent();
+      fittedTimeframes.add(candlesTimeframe);
+      const initialRange = chart.timeScale().getVisibleLogicalRange();
+      if (initialRange) {
+        persistedRangesByTf[candlesTimeframe] = initialRange;
+      }
     } else {
-      if (panes[0]) panes[0].setHeight(500);
+      chart.timeScale().setVisibleLogicalRange(savedRange);
     }
 
-    chart.timeScale().fitContent();
-
-    const resizeObserver = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        if (chartRef.current && entry.contentRect.width > 0) {
-          chartRef.current.applyOptions({ width: entry.contentRect.width });
-        }
-      }
+    const rafId = requestAnimationFrame(() => {
+      isRestoringRangeRef.current = false;
     });
-    resizeObserver.observe(el);
-
-    return () => {
-      resizeObserver.disconnect();
-      if (chartRef.current) {
-        chartRef.current.remove();
-        chartRef.current = null;
-      }
-    };
-  }, [candles, technicals, sigma, paridade, extremos, vtc, overlays, showMacd, showStoch]);
+    return () => cancelAnimationFrame(rafId);
+  }, [candles, technicals, sigma, paridade, extremos, vtc, overlays, candlesTimeframe, showMacd, showStoch]);
 
   const toggleItems: Array<{ key: keyof OverlayToggles; label: string }> = [
     { key: 'sigmaBands', label: 'Níveis ±1σ / ±1.5σ' },
@@ -455,8 +579,18 @@ export function WdoChartPanel({
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
+            onClick={handleResetZoom}
+            title="Ajustar gráfico para exibir todos os candles"
+            className="px-2.5 py-1 text-xs font-medium rounded border border-[#2D384D] bg-[#0E131D] text-slate-300 hover:text-amber-300 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>Resetar Zoom</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setShowMacd((v) => !v)}
-            className={`px-2.5 py-1 text-xs font-medium rounded border transition-colors cursor-pointer ${
+            className={`px-2.5 py-1 text-xs font-medium rounded border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               showMacd
                 ? 'bg-[#1E2738] border-sky-500/50 text-sky-300'
                 : 'bg-[#0E131D] border-[#232B3B] text-slate-500 hover:text-slate-300'
@@ -468,7 +602,7 @@ export function WdoChartPanel({
           <button
             type="button"
             onClick={() => setShowStoch((v) => !v)}
-            className={`px-2.5 py-1 text-xs font-medium rounded border transition-colors cursor-pointer ${
+            className={`px-2.5 py-1 text-xs font-medium rounded border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               showStoch
                 ? 'bg-[#1E2738] border-cyan-500/50 text-cyan-300'
                 : 'bg-[#0E131D] border-[#232B3B] text-slate-500 hover:text-slate-300'
@@ -480,7 +614,7 @@ export function WdoChartPanel({
           <button
             type="button"
             onClick={onToggleVoice}
-            className={`px-2.5 py-1 text-xs font-medium rounded border flex items-center gap-1.5 transition-colors cursor-pointer ${
+            className={`px-2.5 py-1 text-xs font-medium rounded border flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               voiceEnabled
                 ? 'bg-emerald-950/50 border-emerald-500/50 text-emerald-300'
                 : 'bg-[#0E131D] border-[#232B3B] text-slate-400 hover:text-slate-200'
@@ -493,7 +627,7 @@ export function WdoChartPanel({
           <button
             type="button"
             onClick={onTestVoice}
-            className="px-2.5 py-1 text-xs font-medium rounded border border-[#2D384D] bg-[#0E131D] text-slate-300 hover:text-amber-300 transition-colors cursor-pointer"
+            className="px-2.5 py-1 text-xs font-medium rounded border border-[#2D384D] bg-[#0E131D] text-slate-300 hover:text-amber-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             Testar Voz
           </button>

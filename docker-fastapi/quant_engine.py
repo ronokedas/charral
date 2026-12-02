@@ -634,6 +634,33 @@ def compute_technicals(
         "summary": "Preço no meio do caminho. Aguarde tocar uma marcação importante com volume.",
     }
 
+    def _touches(bar_hi: float, bar_lo: float, lvl: float, tol: float = 2.0) -> bool:
+        return lvl > 0.0 and bar_hi >= lvl - tol and bar_lo <= lvl + tol
+
+    res_marks = [
+        ("Máxima Extrema (+1.5σ)", float(sigma["maximaExtrema15"])),
+        ("Máxima Provável (+1σ)", float(sigma["maximaProvavel10"])),
+        ("Extremo 3 Alta", float(extremos["extremo3Alta"])),
+        ("Extremo 2 Alta", float(extremos["extremo2Alta"])),
+        ("Extremo 1 (Máx D-1)", float(extremos["extremo1Alta"])),
+        ("Trava0 Alta (VTC)", float(vtc["trava0Alta"])),
+        ("Trava0 Baixa (VTC)", float(vtc["trava0Baixa"])),
+    ]
+    sup_marks = [
+        ("Mínima Extrema (-1.5σ)", float(sigma["minimaExtrema15"])),
+        ("Mínima Provável (-1σ)", float(sigma["minimaProvavel10"])),
+        ("Extremo 3 Baixa", float(extremos["extremo3Baixa"])),
+        ("Extremo 2 Baixa", float(extremos["extremo2Baixa"])),
+        ("Extremo 1 (Mín D-1)", float(extremos["extremo1Baixa"])),
+        ("Trava1 Alta (VTC)", float(vtc["trava1Alta"])),
+        ("Trava1 Baixa (VTC)", float(vtc["trava1Baixa"])),
+    ]
+    if fibo.get("active"):
+        if fibo.get("direction") == "DOWN":
+            res_marks.extend([("Fibo M1 20%", float(fibo["level20"])), ("Fibo M1 80%", float(fibo["level80"]))])
+        else:
+            sup_marks.extend([("Fibo M1 20%", float(fibo["level20"])), ("Fibo M1 80%", float(fibo["level80"]))])
+
     start_idx = max(20, len(df) - 36)
     for i in range(start_idx, len(df)):
         row = df.iloc[i]
@@ -647,17 +674,20 @@ def compute_technicals(
         bar_vol_ratio = round(float(row["volume"]) / max(avg_v, 1.0), 2)
         vol_ok = bar_vol_ratio >= 1.15
 
-        hit_top = float(row["high"]) >= sigma["maximaProvavel10"] - 2.0 or float(row["high"]) >= extremos["extremo2Alta"] - 2.0
-        hit_bot = float(row["low"]) <= sigma["minimaProvavel10"] + 2.0 or float(row["low"]) <= extremos["extremo2Baixa"] + 2.0
+        r_hi, r_lo = float(row["high"]), float(row["low"])
+        matched_res = next(((lbl, p) for lbl, p in res_marks if _touches(r_hi, r_lo, p, 2.0)), None)
+        matched_sup = next(((lbl, p) for lbl, p in sup_marks if _touches(r_hi, r_lo, p, 2.0)), None)
+        hit_top = matched_res is not None
+        hit_bot = matched_sup is not None
         body = max(abs(float(row["close"]) - float(row["open"])), 0.5)
-        upper_wick = float(row["high"]) - max(float(row["open"]), float(row["close"]))
-        lower_wick = min(float(row["open"]), float(row["close"])) - float(row["low"])
+        upper_wick = r_hi - max(float(row["open"]), float(row["close"]))
+        lower_wick = min(float(row["open"]), float(row["close"])) - r_lo
 
-        top_conf = hit_top and (float(row["high"]) >= bb_up or upper_wick >= body * 0.7) and ((curr_h > 0 and curr_h < prev_h) or (sk > 72 and sk < sk_prev) or (sk > 70 and float(row["close"]) < float(row["open"]) and upper_wick >= body * 0.8)) and (vol_ok or super_dom["absorptionSignal"] == "ABSORCAO_VENDA")
-        bot_conf = hit_bot and (float(row["low"]) <= bb_lo or lower_wick >= body * 0.7) and ((curr_h < 0 and curr_h > prev_h) or (sk < 28 and sk > sk_prev) or (sk < 30 and float(row["close"]) > float(row["open"]) and lower_wick >= body * 0.8)) and (vol_ok or super_dom["absorptionSignal"] == "ABSORCAO_COMPRA")
+        top_conf = hit_top and (r_hi >= bb_up or upper_wick >= body * 0.7) and ((curr_h > 0 and curr_h < prev_h) or (sk > 72 and sk < sk_prev) or (sk > 70 and float(row["close"]) < float(row["open"]) and upper_wick >= body * 0.8)) and (vol_ok or super_dom["absorptionSignal"] == "ABSORCAO_VENDA")
+        bot_conf = hit_bot and (r_lo <= bb_lo or lower_wick >= body * 0.7) and ((curr_h < 0 and curr_h > prev_h) or (sk < 28 and sk > sk_prev) or (sk < 30 and float(row["close"]) > float(row["open"]) and lower_wick >= body * 0.8)) and (vol_ok or super_dom["absorptionSignal"] == "ABSORCAO_COMPRA")
 
         is_last = i == len(df) - 1
-        if top_conf and not lockout_active:
+        if top_conf and matched_res and not lockout_active:
             trigger_candles.append({"time": int(row["time"]), "side": "VENDA"})
             if is_last:
                 rev_type = "REVERSAO_TOPO"
@@ -665,16 +695,16 @@ def compute_technicals(
                 rev_price = float(row["close"])
                 rev_time = int(row["time"])
                 vol_ratio_last = bar_vol_ratio
-                stop_ref = round_half_tick(max(float(row["high"]), sigma["maximaExtrema15"]) + 4.5)
+                stop_ref = round_half_tick(max(r_hi, matched_res[1]) + 4.5)
                 target_ref = round_half_tick((vwap_last + sigma["equilibrio"]) / 2.0)
                 entry_plan = {
                     "action": "VENDA",
                     "entryPrice": rev_price,
                     "stopRef": stop_ref,
                     "targetRef": target_ref,
-                    "summary": f"Venda em {rev_price:.1f} · Alvo {target_ref:.1f} · Stop {stop_ref:.1f}.",
+                    "summary": f"Venda em {matched_res[0]} ({rev_price:.1f}) · Alvo {target_ref:.1f} · Stop {stop_ref:.1f}.",
                 }
-        elif bot_conf and not lockout_active:
+        elif bot_conf and matched_sup and not lockout_active:
             trigger_candles.append({"time": int(row["time"]), "side": "COMPRA"})
             if is_last:
                 rev_type = "REVERSAO_FUNDO"
@@ -682,14 +712,14 @@ def compute_technicals(
                 rev_price = float(row["close"])
                 rev_time = int(row["time"])
                 vol_ratio_last = bar_vol_ratio
-                stop_ref = round_half_tick(min(float(row["low"]), sigma["minimaExtrema15"]) - 4.5)
+                stop_ref = round_half_tick(min(r_lo, matched_sup[1]) - 4.5)
                 target_ref = round_half_tick((vwap_last + sigma["equilibrio"]) / 2.0)
                 entry_plan = {
                     "action": "COMPRA",
                     "entryPrice": rev_price,
                     "stopRef": stop_ref,
                     "targetRef": target_ref,
-                    "summary": f"Compra em {rev_price:.1f} · Alvo {target_ref:.1f} · Stop {stop_ref:.1f}.",
+                    "summary": f"Compra em {matched_sup[0]} ({rev_price:.1f}) · Alvo {target_ref:.1f} · Stop {stop_ref:.1f}.",
                 }
         elif is_last:
             vol_ratio_last = bar_vol_ratio
@@ -732,29 +762,58 @@ def compute_macro_diagnostic(quotes: List[Dict[str, Any]], wdo_price: float, equ
     soy = round(pct("ZS=F"), 2)
     comm = round((brent + soy) / 2.0, 2)
 
-    score = 0.0
-    score += max(-25.0, min(25.0, mxn * 24.0))
-    score += max(-22.0, min(22.0, -europa * 18.0))
-    score += max(-18.0, min(18.0, dxy * 22.0))
-    score += max(-15.0, min(15.0, us10y * 6.0))
-    score += max(-10.0, min(10.0, vix * 1.8))
-    score += max(-12.0, min(12.0, -comm * 6.0))
-    if equilibrio > 0 and wdo_price > 0:
-        score += max(-10.0, min(10.0, ((wdo_price - equilibrio) / equilibrio) * 1200.0))
-
-    final_score = int(round(max(-100.0, min(100.0, score))))
+    # Score (-100 to +100) driven EXCLUSIVELY by Europa (inverse) + USD/MXN (direct)
+    mxn_contrib = max(-50.0, min(50.0, mxn * 48.0))
+    europa_contrib = max(-50.0, min(50.0, -europa * 35.0))
+    final_score = int(round(max(-100.0, min(100.0, mxn_contrib + europa_contrib))))
     alertas = []
 
-    if us10y > 0.5 and gold > 0.25:
-        alertas.append({"titulo": "Divergência Juros x Ouro", "descricao": "Alta nominal de juros nos EUA (risco/inflação); pressiona DI e WDO para cima."})
-    if dxy > 0.15 and brent > 0.5 and soy > 0.4 and vix < -1.0:
-        alertas.append({"titulo": "Fluxo Comercial vs. Externo", "descricao": "DXY pressiona WDO, mas fluxo de commodities e queda do VIX podem segurar a alta do Real."})
+    if mxn > 0.2 and europa < -0.2:
+        alertas.append({
+            "id": "eu-mxn-bull",
+            "severity": "ALTA",
+            "titulo": "Confluência Europa + USD/MXN pró-Dólar",
+            "descricao": f"USD/MXN sobe +{mxn}% enquanto Europa recua {europa}%. Fluxo externo pressiona WDO para cima.",
+        })
+    elif mxn < -0.2 and europa > 0.2:
+        alertas.append({
+            "id": "eu-mxn-bear",
+            "severity": "INFO",
+            "titulo": "Confluência Europa + USD/MXN pró-Real",
+            "descricao": f"Europa avança +{europa}% e USD/MXN cai {mxn}%. Apetite a risco externo favorece queda no WDO.",
+        })
+    elif abs(mxn) > 0.15 and abs(europa) > 0.15 and ((mxn > 0 and europa > 0) or (mxn < 0 and europa < 0)):
+        alertas.append({
+            "id": "eu-mxn-div",
+            "severity": "ATENCAO",
+            "titulo": "Divergência entre Europa e USD/MXN",
+            "descricao": f"Europa ({europa:+.2f}%) e Peso Mexicano ({mxn:+.2f}%) apontam direções opostas para o WDO.",
+        })
 
+    # Secondary alerts: strictly informative only (zero influence on score or bias)
+    if us10y > 0.5 and gold > 0.25:
+        alertas.append({
+            "id": "ust-gold-div",
+            "severity": "ALTA",
+            "titulo": "Divergência Juros EUA x Ouro (Informativo)",
+            "descricao": "Alta nominal de juros nos EUA (risco/inflação) com Ouro em alta simultânea; leitura informativa, sem influência no score.",
+        })
+    if dxy > 0.15 and brent > 0.5 and soy > 0.4 and vix < -1.0:
+        alertas.append({
+            "id": "comm-vs-dxy",
+            "severity": "ATENCAO",
+            "titulo": "Fluxo Comercial vs. Externo (Informativo)",
+            "descricao": "DXY pressiona, mas commodities (Soja e Brent) e queda do VIX sustentam o Real; leitura informativa, sem influência no score.",
+        })
+
+    has_eu_mxn_div = any(a.get("id") == "eu-mxn-div" for a in alertas)
     vies = "LATERAL / CUIDADO COM DIVERGÊNCIA"
-    if final_score >= 24:
+    if final_score >= 20 and not has_eu_mxn_div:
         vies = "VIÉS DE ALTA"
-    elif final_score <= -24:
+    elif final_score <= -20 and not has_eu_mxn_div:
         vies = "VIÉS DE BAIXA"
+    elif abs(final_score) >= 42:
+        vies = "VIÉS DE ALTA" if final_score > 0 else "VIÉS DE BAIXA"
 
     return {
         "score": final_score,

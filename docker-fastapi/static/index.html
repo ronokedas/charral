@@ -30,7 +30,8 @@
         <div class="lg:col-span-8 bg-[#121721] border border-[#232B3B] rounded-lg p-3 space-y-2">
           <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[#232B3B] pb-2 text-xs">
             <div class="flex gap-1" id="tf-buttons"></div>
-            <div class="flex gap-2">
+            <div class="flex flex-wrap gap-2">
+              <button onclick="resetZoom()" id="btn-reset-zoom" class="px-2 py-1 rounded border border-[#2D384D] bg-[#0E131D] text-slate-300 hover:text-amber-300">Resetar Zoom</button>
               <button onclick="toggleFibo()" id="btn-fibo" class="px-2 py-1 rounded border border-[#232B3B] bg-[#0E131D] text-slate-400">Fibo M1 20/50/80</button>
               <button onclick="toggleOsc('macd')" id="btn-macd" class="px-2 py-1 rounded border border-[#232B3B] bg-[#0E131D]">Mostrar MACD</button>
               <button onclick="toggleOsc('stoch')" id="btn-stoch" class="px-2 py-1 rounded border border-[#232B3B] bg-[#0E131D]">Ocultar Estocástico</button>
@@ -63,11 +64,24 @@
 
   <script>
     let activeTf = 'M1';
+    let currentDataTf = 'M1';
     let showMacd = false;
     let showStoch = true;
     let showFibo = false;
     let voiceEnabled = true;
     let lastSpoken = null;
+
+    let mainChart = null;
+    let candleSeries = null;
+    let activePriceLines = [];
+    let macdChart = null;
+    let macdHistSeries = null;
+    let stochChart = null;
+    let stochKSeries = null;
+
+    const savedRangesByTf = {};
+    const fittedTfs = new Set();
+    let isRestoringRange = true;
 
     function showTab(name) {
       ['painel', 'agenda', 'matriz'].forEach(t => {
@@ -77,6 +91,17 @@
     function setTf(tf) {
       activeTf = tf;
       loadState(false);
+    }
+    function resetZoom() {
+      if (!mainChart) return;
+      isRestoringRange = true;
+      mainChart.timeScale().fitContent();
+      const range = mainChart.timeScale().getVisibleLogicalRange();
+      if (range) savedRangesByTf[currentDataTf] = range;
+      fittedTfs.add(currentDataTf);
+      if (macdChart && range) macdChart.timeScale().setVisibleLogicalRange(range);
+      if (stochChart && range) stochChart.timeScale().setVisibleLogicalRange(range);
+      requestAnimationFrame(() => { isRestoringRange = false; });
     }
     function toggleOsc(which) {
       if (which === 'macd') showMacd = !showMacd;
@@ -174,51 +199,103 @@
 
       const tMap = new Map((data.technicals.triggerCandles || []).map(t => [t.time, t.side]));
       const container = document.getElementById('chart-container');
-      container.innerHTML = '';
-      const chart = LightweightCharts.createChart(container, {
-        layout: { background: { color: '#0E131D' }, textColor: '#94A3B8' },
-        grid: { vertLines: { color: '#171F2E' }, horzLines: { color: '#171F2E' } },
-        timeScale: { timeVisible: true }
-      });
-      const cs = chart.addCandlestickSeries({ upColor: '#10B981', downColor: '#EF4444', borderVisible: false });
-      cs.setData(data.candles.map(c => {
+      isRestoringRange = true;
+      currentDataTf = data.timeframe || activeTf;
+
+      if (!mainChart) {
+        container.innerHTML = '';
+        mainChart = LightweightCharts.createChart(container, {
+          layout: { background: { color: '#0E131D' }, textColor: '#94A3B8' },
+          grid: { vertLines: { color: '#171F2E' }, horzLines: { color: '#171F2E' } },
+          timeScale: { timeVisible: true, rightOffset: 5 }
+        });
+        candleSeries = mainChart.addCandlestickSeries({ upColor: '#10B981', downColor: '#EF4444', borderVisible: false });
+        mainChart.timeScale().subscribeVisibleLogicalRangeChange(range => {
+          if (!isRestoringRange && range) {
+            savedRangesByTf[currentDataTf] = range;
+            if (macdChart && showMacd) macdChart.timeScale().setVisibleLogicalRange(range);
+            if (stochChart && showStoch) stochChart.timeScale().setVisibleLogicalRange(range);
+          }
+        });
+        window.addEventListener('resize', () => {
+          if (mainChart && container.clientWidth > 0) mainChart.applyOptions({ width: container.clientWidth });
+          const mc = document.getElementById('macd-container');
+          if (macdChart && mc && mc.clientWidth > 0) macdChart.applyOptions({ width: mc.clientWidth });
+          const sc = document.getElementById('stoch-container');
+          if (stochChart && sc && sc.clientWidth > 0) stochChart.applyOptions({ width: sc.clientWidth });
+        });
+      }
+
+      candleSeries.setData(data.candles.map(c => {
         const s = tMap.get(c.time);
         if (s === 'COMPRA') return { ...c, color: '#06B6D4', borderColor: '#22D3EE', wickColor: '#22D3EE' };
         if (s === 'VENDA') return { ...c, color: '#EC4899', borderColor: '#F472B6', wickColor: '#F472B6' };
         return c;
       }));
-      cs.createPriceLine({ price: data.sigma.maximaExtrema15, color: '#EF4444', title: '+1.5σ' });
-      cs.createPriceLine({ price: data.sigma.maximaProvavel10, color: '#F87171', title: '+1σ' });
-      cs.createPriceLine({ price: data.paridade.precoJustoParidade, color: '#F59E0B', title: 'Justo' });
-      cs.createPriceLine({ price: data.sigma.minimaProvavel10, color: '#34D399', title: '-1σ' });
-      cs.createPriceLine({ price: data.sigma.minimaExtrema15, color: '#10B981', title: '-1.5σ' });
+
+      activePriceLines.forEach(pl => candleSeries.removePriceLine(pl));
+      activePriceLines = [];
+      const addLine = (price, color, title) => {
+        if (Number.isFinite(price) && price > 0) {
+          activePriceLines.push(candleSeries.createPriceLine({ price, color, title }));
+        }
+      };
+
+      addLine(data.sigma.maximaExtrema15, '#EF4444', '+1.5σ');
+      addLine(data.sigma.maximaProvavel10, '#F87171', '+1σ');
+      addLine(data.paridade.precoJustoParidade, '#F59E0B', 'Justo');
+      addLine(data.sigma.minimaProvavel10, '#34D399', '-1σ');
+      addLine(data.sigma.minimaExtrema15, '#10B981', '-1.5σ');
+
       const f = data.technicals.fibo;
       if (showFibo && f && f.active) {
-        cs.createPriceLine({ price: f.level0, color: '#94A3B8', title: 'Fibo 0% (M1)' });
-        cs.createPriceLine({ price: f.level20, color: f.triggerZone === '20%' ? '#F59E0B' : '#A78BFA', title: 'Fibo 20% (M1)' });
-        cs.createPriceLine({ price: f.level50, color: '#C084FC', title: 'Fibo 50% (M1)' });
-        cs.createPriceLine({ price: f.level80, color: f.triggerZone === '80%' ? '#F59E0B' : '#A78BFA', title: 'Fibo 80% (M1)' });
-        cs.createPriceLine({ price: f.level100, color: '#94A3B8', title: 'Fibo 100% (M1)' });
+        addLine(f.level0, '#94A3B8', 'Fibo 0% (M1)');
+        addLine(f.level20, f.triggerZone === '20%' ? '#F59E0B' : '#A78BFA', 'Fibo 20% (M1)');
+        addLine(f.level50, '#C084FC', 'Fibo 50% (M1)');
+        addLine(f.level80, f.triggerZone === '80%' ? '#F59E0B' : '#A78BFA', 'Fibo 80% (M1)');
+        addLine(f.level100, '#94A3B8', 'Fibo 100% (M1)');
       }
       document.getElementById('fibo-strip').innerHTML = f && f.active
         ? `Fibo M1 (${f.direction} · ${f.legPoints.toFixed(1)} pts): 20%=<b class="text-amber-300">${f.level20.toFixed(1)}</b> · 50%=${f.level50.toFixed(1)} · 80%=<b class="text-amber-300">${f.level80.toFixed(1)}</b> · ${f.statusReason}`
         : (f ? f.statusReason : '');
-      chart.timeScale().fitContent();
 
       if (showMacd) {
         const mc = document.getElementById('macd-container');
-        mc.innerHTML = '';
-        const mChart = LightweightCharts.createChart(mc, { layout: { background: { color: '#0E131D' }, textColor: '#94A3B8' }, timeScale: { visible: false } });
-        mChart.addHistogramSeries().setData(data.technicals.macd.map(m => ({ time: m.time, value: m.histogram, color: m.histogram >= 0 ? '#10B981' : '#EF4444' })));
-        mChart.timeScale().fitContent();
+        if (!macdChart) {
+          mc.innerHTML = '';
+          macdChart = LightweightCharts.createChart(mc, { layout: { background: { color: '#0E131D' }, textColor: '#94A3B8' }, timeScale: { visible: false } });
+          macdHistSeries = macdChart.addHistogramSeries();
+        } else if (mc.clientWidth > 0) {
+          macdChart.applyOptions({ width: mc.clientWidth });
+        }
+        macdHistSeries.setData(data.technicals.macd.map(m => ({ time: m.time, value: m.histogram, color: m.histogram >= 0 ? '#10B981' : '#EF4444' })));
       }
       if (showStoch) {
         const sc = document.getElementById('stoch-container');
-        sc.innerHTML = '';
-        const sChart = LightweightCharts.createChart(sc, { layout: { background: { color: '#0E131D' }, textColor: '#94A3B8' }, timeScale: { visible: false } });
-        sChart.addLineSeries({ color: '#22D3EE', lineWidth: 1 }).setData(data.technicals.stochastic.map(s => ({ time: s.time, value: s.k })));
-        sChart.timeScale().fitContent();
+        if (!stochChart) {
+          sc.innerHTML = '';
+          stochChart = LightweightCharts.createChart(sc, { layout: { background: { color: '#0E131D' }, textColor: '#94A3B8' }, timeScale: { visible: false } });
+          stochKSeries = stochChart.addLineSeries({ color: '#22D3EE', lineWidth: 1 });
+        } else if (sc.clientWidth > 0) {
+          stochChart.applyOptions({ width: sc.clientWidth });
+        }
+        stochKSeries.setData(data.technicals.stochastic.map(s => ({ time: s.time, value: s.k })));
       }
+
+      if (!fittedTfs.has(currentDataTf) || !savedRangesByTf[currentDataTf]) {
+        mainChart.timeScale().fitContent();
+        fittedTfs.add(currentDataTf);
+        const initialRange = mainChart.timeScale().getVisibleLogicalRange();
+        if (initialRange) savedRangesByTf[currentDataTf] = initialRange;
+      } else {
+        mainChart.timeScale().setVisibleLogicalRange(savedRangesByTf[currentDataTf]);
+      }
+      const syncedRange = savedRangesByTf[currentDataTf];
+      if (syncedRange) {
+        if (macdChart && showMacd) macdChart.timeScale().setVisibleLogicalRange(syncedRange);
+        if (stochChart && showStoch) stochChart.timeScale().setVisibleLogicalRange(syncedRange);
+      }
+      requestAnimationFrame(() => { isRestoringRange = false; });
 
       const rev = data.technicals.reversal;
       if (rev && rev.active && rev.time) {

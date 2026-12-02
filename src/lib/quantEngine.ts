@@ -1115,6 +1115,9 @@ export function computeTechnicalAnalysis(
     },
   };
 
+  const touchesLevel = (bar: Candle5m, level: number, tol = 2.0): boolean =>
+    Number.isFinite(level) && level > 0 && bar.high >= level - tol && bar.low <= level + tol;
+
   for (let i = Math.max(26, candles.length - 36); i < candles.length; i++) {
     const c = candles[i];
     const bb = bbMap.get(c.time);
@@ -1132,29 +1135,45 @@ export function computeTechnicalAnalysis(
     const volOk = barVolRatio >= 1.15;
 
     const isLast = i === candles.length - 1;
-    const fiboUpperHit =
-      isLast &&
-      fibo.active &&
-      fibo.direction === 'DOWN' &&
-      (fibo.triggerZone === '20%' || fibo.triggerZone === '80%');
-    const fiboLowerHit =
-      isLast &&
-      fibo.active &&
-      fibo.direction === 'UP' &&
-      (fibo.triggerZone === '20%' || fibo.triggerZone === '80%');
 
-    const hitUpperBand =
-      c.high >= sigma.maximaProvavel10 - 2.0 ||
-      (extremos.extremo2Alta > sigma.equilibrio + 5 && c.high >= extremos.extremo2Alta - 2.0) ||
-      (extremos.extremo1Alta > sigma.equilibrio + 5 && c.high >= extremos.extremo1Alta - 1.5) ||
-      (vtc.trava0Baixa > sigma.equilibrio + 5 && c.high >= vtc.trava0Baixa - 2.0) ||
-      fiboUpperHit;
-    const hitLowerBand =
-      c.low <= sigma.minimaProvavel10 + 2.0 ||
-      (extremos.extremo2Baixa < sigma.equilibrio - 5 && c.low <= extremos.extremo2Baixa + 2.0) ||
-      (extremos.extremo1Baixa < sigma.equilibrio - 5 && c.low <= extremos.extremo1Baixa + 1.5) ||
-      (vtc.trava1Baixa < sigma.equilibrio - 5 && c.low <= vtc.trava1Baixa + 2.0) ||
-      fiboLowerHit;
+    // Mandatory restriction: Triggers ONLY allowed directly at valid Markings (±1σ/±1.5σ, Extremos WDO, Travas VTC, Fibo M1 20%/80%)
+    const resMarkings: Array<{ label: string; price: number }> = [
+      { label: 'Máxima Extrema (+1.5σ)', price: sigma.maximaExtrema15 },
+      { label: 'Máxima Provável (+1σ)', price: sigma.maximaProvavel10 },
+      { label: 'Extremo 3 Alta', price: extremos.extremo3Alta },
+      { label: 'Extremo 2 Alta', price: extremos.extremo2Alta },
+      { label: 'Extremo 1 (Máx D-1)', price: extremos.extremo1Alta },
+      { label: 'Trava0 Alta (VTC)', price: vtc.trava0Alta },
+      { label: 'Trava0 Baixa (VTC)', price: vtc.trava0Baixa },
+    ];
+    const supMarkings: Array<{ label: string; price: number }> = [
+      { label: 'Mínima Extrema (-1.5σ)', price: sigma.minimaExtrema15 },
+      { label: 'Mínima Provável (-1σ)', price: sigma.minimaProvavel10 },
+      { label: 'Extremo 3 Baixa', price: extremos.extremo3Baixa },
+      { label: 'Extremo 2 Baixa', price: extremos.extremo2Baixa },
+      { label: 'Extremo 1 (Mín D-1)', price: extremos.extremo1Baixa },
+      { label: 'Trava1 Alta (VTC)', price: vtc.trava1Alta },
+      { label: 'Trava1 Baixa (VTC)', price: vtc.trava1Baixa },
+    ];
+
+    if (fibo.active) {
+      if (fibo.direction === 'DOWN') {
+        resMarkings.push(
+          { label: 'Fibo M1 20%', price: fibo.level20 },
+          { label: 'Fibo M1 80%', price: fibo.level80 }
+        );
+      } else {
+        supMarkings.push(
+          { label: 'Fibo M1 20%', price: fibo.level20 },
+          { label: 'Fibo M1 80%', price: fibo.level80 }
+        );
+      }
+    }
+
+    const matchedRes = resMarkings.find((m) => touchesLevel(c, m.price, 2.0)) ?? null;
+    const matchedSup = supMarkings.find((m) => touchesLevel(c, m.price, 2.0)) ?? null;
+    const hitUpperBand = matchedRes !== null;
+    const hitLowerBand = matchedSup !== null;
 
     const bbUpperBreach = c.high >= bb.upper;
     const bbLowerBreach = c.low <= bb.lower;
@@ -1185,7 +1204,7 @@ export function computeTechnicalAnalysis(
       (macdBottomLoss || stochOversoldTurn) &&
       (volOk || superDom.absorptionSignal === 'ABSORCAO_COMPRA');
 
-    if (topConfluence) {
+    if (topConfluence && matchedRes) {
       if (!lockout.active) {
         triggerCandles.push({ time: c.time, side: 'VENDA' });
         reversalMarkers.push({
@@ -1197,21 +1216,15 @@ export function computeTechnicalAnalysis(
         });
       }
       if (isLast) {
-        const bandLabel = fiboUpperHit
-          ? `Fibo M1 ${fibo.triggerZone}`
-          : c.high >= sigma.maximaExtrema15 - 2.0
-            ? 'Máxima Extrema (+1.5σ)'
-            : c.high >= sigma.maximaProvavel10 - 2.0
-              ? 'Máxima Provável (+1σ)'
-              : 'Extremo / Trava VTC';
-        const stopRef = roundToHalfTick(Math.max(c.high, sigma.maximaExtrema15) + 4.5);
+        const bandLabel = matchedRes.label;
+        const stopRef = roundToHalfTick(Math.max(c.high, matchedRes.price) + 4.5);
         const targetRef = roundToHalfTick((vwapLast + sigma.equilibrio) / 2);
         latestReversal = {
           active: !lockout.active,
           blockedByCalendar: lockout.active,
           type: 'REVERSAO_TOPO',
           reasons: [
-            `Rejeição em ${bandLabel}`,
+            `Rejeição em ${bandLabel} (${matchedRes.price.toFixed(1)})`,
             `Volume ${barVolRatio}x da média + SuperDOM`,
             bbUpperBreach ? 'Rompimento Bollinger Superior (20,2)' : 'Pavio de rejeição na resistência',
             macdTopLoss ? 'MACD perdendo força compradora' : 'Estocástico (14,3) virando em sobrecompra',
@@ -1222,7 +1235,7 @@ export function computeTechnicalAnalysis(
           bollingerBreach: bbUpperBreach,
           macdMomentumLoss: macdTopLoss,
           stochDivergence: stochOverboughtTurn,
-          fiboConfluence: fibo.triggerZone !== 'NONE',
+          fiboConfluence: fibo.triggerZone !== 'NONE' || bandLabel.startsWith('Fibo M1'),
           volumeConfirmed: volOk,
           volumeRatio: barVolRatio,
           entryPlan: {
@@ -1232,11 +1245,11 @@ export function computeTechnicalAnalysis(
             targetRef,
             summary: lockout.active
               ? 'Bloqueado por notícia ±15m.'
-              : `Venda em ${c.close.toFixed(1)} · Alvo ${targetRef.toFixed(1)} · Stop técnico ${stopRef.toFixed(1)}.`,
+              : `Venda em ${bandLabel} (${c.close.toFixed(1)}) · Alvo ${targetRef.toFixed(1)} · Stop ${stopRef.toFixed(1)}.`,
           },
         };
       }
-    } else if (bottomConfluence) {
+    } else if (bottomConfluence && matchedSup) {
       if (!lockout.active) {
         triggerCandles.push({ time: c.time, side: 'COMPRA' });
         reversalMarkers.push({
@@ -1248,21 +1261,15 @@ export function computeTechnicalAnalysis(
         });
       }
       if (isLast) {
-        const bandLabel = fiboLowerHit
-          ? `Fibo M1 ${fibo.triggerZone}`
-          : c.low <= sigma.minimaExtrema15 + 2.0
-            ? 'Mínima Extrema (-1.5σ)'
-            : c.low <= sigma.minimaProvavel10 + 2.0
-              ? 'Mínima Provável (-1σ)'
-              : 'Extremo / Trava VTC';
-        const stopRef = roundToHalfTick(Math.min(c.low, sigma.minimaExtrema15) - 4.5);
+        const bandLabel = matchedSup.label;
+        const stopRef = roundToHalfTick(Math.min(c.low, matchedSup.price) - 4.5);
         const targetRef = roundToHalfTick((vwapLast + sigma.equilibrio) / 2);
         latestReversal = {
           active: !lockout.active,
           blockedByCalendar: lockout.active,
           type: 'REVERSAO_FUNDO',
           reasons: [
-            `Defesa em ${bandLabel}`,
+            `Defesa em ${bandLabel} (${matchedSup.price.toFixed(1)})`,
             `Volume ${barVolRatio}x da média + SuperDOM`,
             bbLowerBreach ? 'Rompimento Bollinger Inferior (20,2)' : 'Pavio de absorção no suporte',
             macdBottomLoss ? 'MACD perdendo força vendedora' : 'Estocástico (14,3) virando em sobrevenda',
@@ -1273,7 +1280,7 @@ export function computeTechnicalAnalysis(
           bollingerBreach: bbLowerBreach,
           macdMomentumLoss: macdBottomLoss,
           stochDivergence: stochOversoldTurn,
-          fiboConfluence: fibo.triggerZone !== 'NONE',
+          fiboConfluence: fibo.triggerZone !== 'NONE' || bandLabel.startsWith('Fibo M1'),
           volumeConfirmed: volOk,
           volumeRatio: barVolRatio,
           entryPlan: {
@@ -1283,7 +1290,7 @@ export function computeTechnicalAnalysis(
             targetRef,
             summary: lockout.active
               ? 'Bloqueado por notícia ±15m.'
-              : `Compra em ${c.close.toFixed(1)} · Alvo ${targetRef.toFixed(1)} · Stop técnico ${stopRef.toFixed(1)}.`,
+              : `Compra em ${bandLabel} (${c.close.toFixed(1)}) · Alvo ${targetRef.toFixed(1)} · Stop ${stopRef.toFixed(1)}.`,
           },
         };
       }
@@ -1369,31 +1376,20 @@ export function computeMacroDiagnostic(
   const soyDelta = getPct('ZS=F');
   const commoditiesDeltaPct = Number(((brentDelta + soyDelta) / 2).toFixed(2));
 
-  // Weighted institutional score (-100 to +100) prioritizing Europe (inverse) & USD/MXN (direct)
-  let score = 0;
-  score += Math.max(-25, Math.min(25, usdMxnDeltaPct * 24)); // USD/MXN up -> WDO up
-  score += Math.max(-22, Math.min(22, -europaDeltaPct * 18)); // Europe up -> WDO down
-  score += Math.max(-18, Math.min(18, dxyDeltaPct * 22)); // DXY up -> WDO up
-  score += Math.max(-15, Math.min(15, us10yDeltaPct * 6)); // US10Y up -> WDO up
-  score += Math.max(-10, Math.min(10, vixDeltaPct * 1.8)); // VIX up -> WDO up
-  score += Math.max(-12, Math.min(12, -commoditiesDeltaPct * 6)); // Brent + Soja up -> Real strengthens -> WDO down
-
-  if (equilibrio > 0 && currentWdoPrice > 0) {
-    const diffPct = ((currentWdoPrice - equilibrio) / equilibrio) * 100;
-    score += Math.max(-10, Math.min(10, diffPct * 12));
-  }
-
-  const finalScore = Math.round(Math.max(-100, Math.min(100, score)));
+  // Score (-100 to +100) driven EXCLUSIVELY by Europa (inverse) + USD/MXN (direct)
+  const mxnContribution = Math.max(-50, Math.min(50, usdMxnDeltaPct * 48)); // USD/MXN up -> WDO up
+  const europaContribution = Math.max(-50, Math.min(50, -europaDeltaPct * 35)); // Europa up -> WDO down
+  const finalScore = Math.round(Math.max(-100, Math.min(100, mxnContribution + europaContribution)));
 
   const alertas: MacroDiagnostic['alertas'] = [];
 
-  // Video rule 1: Europa & USD/MXN alignment
+  // Primary rule (determines score & directional bias): Europa & USD/MXN alignment
   if (usdMxnDeltaPct > 0.2 && europaDeltaPct < -0.2) {
     alertas.push({
       id: 'eu-mxn-bull',
       severity: 'ALTA',
       titulo: 'Confluência Europa + USD/MXN pró-Dólar',
-      descricao: `USD/MXN sobe ${usdMxnDeltaPct > 0 ? '+' : ''}${usdMxnDeltaPct}% enquanto Europa recua ${europaDeltaPct}%. Fluxo estrangeiro pressiona WDO para cima.`,
+      descricao: `USD/MXN sobe +${usdMxnDeltaPct}% enquanto Europa recua ${europaDeltaPct}%. Fluxo externo pressiona WDO para cima.`,
     });
   } else if (usdMxnDeltaPct < -0.2 && europaDeltaPct > 0.2) {
     alertas.push({
@@ -1402,48 +1398,47 @@ export function computeMacroDiagnostic(
       titulo: 'Confluência Europa + USD/MXN pró-Real',
       descricao: `Europa avança +${europaDeltaPct}% e USD/MXN cai ${usdMxnDeltaPct}%. Apetite a risco externo favorece queda no WDO.`,
     });
-  } else if (Math.sign(usdMxnDeltaPct) === Math.sign(europaDeltaPct) && Math.abs(usdMxnDeltaPct) > 0.15) {
+  } else if (Math.sign(usdMxnDeltaPct) === Math.sign(europaDeltaPct) && Math.abs(usdMxnDeltaPct) > 0.15 && Math.abs(europaDeltaPct) > 0.15) {
     alertas.push({
       id: 'eu-mxn-div',
       severity: 'ATENCAO',
       titulo: 'Divergência entre Europa e USD/MXN',
-      descricao: `Europa (${europaDeltaPct > 0 ? '+' : ''}${europaDeltaPct}%) e Peso Mexicano (${usdMxnDeltaPct > 0 ? '+' : ''}${usdMxnDeltaPct}%) apontam direções opostas; evite antecipar rompimentos.`,
+      descricao: `Europa (${europaDeltaPct > 0 ? '+' : ''}${europaDeltaPct}%) e Peso Mexicano (${usdMxnDeltaPct > 0 ? '+' : ''}${usdMxnDeltaPct}%) apontam direções opostas para o WDO; evite antecipar rompimentos.`,
     });
   }
 
-  // Prompt Rule: Juros x Ouro divergence
+  // Secondary alerts: strictly informative only (zero influence on score or bias)
   if (us10yDeltaPct > 0.5 && goldDelta > 0.25) {
     alertas.push({
       id: 'ust-gold-div',
       severity: 'ALTA',
-      titulo: 'Divergência Juros EUA x Ouro',
+      titulo: 'Divergência Juros EUA x Ouro (Informativo)',
       descricao:
-        'Alta nominal de juros nos EUA (risco/inflação) com Ouro em alta simultânea; pressiona curva DI e WDO para cima.',
+        'Alta nominal de juros nos EUA (risco/inflação) com Ouro em alta simultânea; leitura informativa, sem influência no score.',
     });
   }
 
-  // Prompt Rule: Fluxo Comercial vs Externo
   if (dxyDeltaPct > 0.15 && brentDelta > 0.5 && soyDelta > 0.4 && vixDeltaPct < -1.0) {
     alertas.push({
       id: 'comm-vs-dxy',
       severity: 'ATENCAO',
-      titulo: 'Fluxo Comercial vs. Externo',
+      titulo: 'Fluxo Comercial vs. Externo (Informativo)',
       descricao:
-        'DXY pressiona WDO, mas fluxo forte de commodities (Soja e Brent) e queda do VIX podem segurar a alta frente ao Real.',
+        'DXY pressiona, mas commodities (Soja e Brent) e queda do VIX sustentam o Real; leitura informativa, sem influência no score.',
     });
   }
 
   let vies: MacroDiagnostic['vies'] = 'LATERAL / CUIDADO COM DIVERGÊNCIA';
-  const hasDivergence = alertas.some((a) => a.severity === 'ATENCAO');
-  if (finalScore >= 24 && !hasDivergence) {
+  const hasEuMxnDivergence = alertas.some((a) => a.id === 'eu-mxn-div');
+  if (finalScore >= 20 && !hasEuMxnDivergence) {
     vies = 'VIÉS DE ALTA';
-  } else if (finalScore <= -24 && !hasDivergence) {
+  } else if (finalScore <= -20 && !hasEuMxnDivergence) {
     vies = 'VIÉS DE BAIXA';
   } else if (Math.abs(finalScore) >= 42) {
     vies = finalScore > 0 ? 'VIÉS DE ALTA' : 'VIÉS DE BAIXA';
   }
 
-  const panoramaResumo = `Panorama BRT: USD/MXN (${usdMxnDeltaPct >= 0 ? '+' : ''}${usdMxnDeltaPct}%) e Bolsas Europeias (${europaDeltaPct >= 0 ? '+' : ''}${europaDeltaPct}%) lideram a leitura direcional, com DXY em ${dxyDeltaPct >= 0 ? '+' : ''}${dxyDeltaPct}%, Treasury 10Y (${us10yDeltaPct >= 0 ? '+' : ''}${us10yDeltaPct}%) e Commodities agrícolas/energia (${commoditiesDeltaPct >= 0 ? '+' : ''}${commoditiesDeltaPct}%).`;
+  const panoramaResumo = `Panorama BRT (Score 100% Europa + USD/MXN): USD/MXN (${usdMxnDeltaPct >= 0 ? '+' : ''}${usdMxnDeltaPct}%) e Bolsas Europeias (${europaDeltaPct >= 0 ? '+' : ''}${europaDeltaPct}%) definem o score direcional. Demais ativos (DXY ${dxyDeltaPct >= 0 ? '+' : ''}${dxyDeltaPct}%, Treasury 10Y ${us10yDeltaPct >= 0 ? '+' : ''}${us10yDeltaPct}%, Commodities ${commoditiesDeltaPct >= 0 ? '+' : ''}${commoditiesDeltaPct}%) seguem apenas informativos.`;
 
   return {
     score: finalScore,

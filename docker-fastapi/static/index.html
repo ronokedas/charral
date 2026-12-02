@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="pt-BR" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WDO Quant Terminal — Docker FastAPI</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
+</head>
+<body class="bg-[#0B0E14] text-slate-100 font-sans">
+  <header class="border-b border-[#232B3B] bg-[#0E131D] px-6 h-14 flex items-center justify-between gap-8">
+    <span class="font-bold text-base">WDO Quant Terminal</span>
+    <nav class="flex gap-6 text-sm">
+      <button onclick="showTab('painel')" class="tab-btn text-amber-300 font-medium">Painel Ao Vivo</button>
+      <button onclick="showTab('agenda')" class="tab-btn text-slate-400">Roteiro & Agenda</button>
+      <button onclick="showTab('matriz')" class="tab-btn text-slate-400">Matriz de Leitura</button>
+    </nav>
+    <button onclick="loadState(true)" class="px-4 py-1.5 text-xs font-semibold rounded bg-amber-500 text-slate-950">Atualizar Dados</button>
+  </header>
+
+  <div id="ticker-tape" class="border-b border-[#232B3B] px-6 py-2 flex gap-5 overflow-x-auto text-xs font-mono"></div>
+
+  <main class="p-6 max-w-[1500px] mx-auto space-y-4">
+    <div id="lockout-banner" class="hidden bg-red-950/60 border border-red-600 rounded p-3 text-xs text-red-200 font-semibold"></div>
+
+    <section id="tab-painel" class="space-y-4">
+      <div id="diagnostic-box" class="bg-[#121721] border border-[#232B3B] rounded-lg p-4 flex flex-wrap justify-between items-center gap-4"></div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <div class="lg:col-span-8 bg-[#121721] border border-[#232B3B] rounded-lg p-3 space-y-2">
+          <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[#232B3B] pb-2 text-xs">
+            <div class="flex gap-1" id="tf-buttons"></div>
+            <div class="flex gap-2">
+              <button onclick="toggleFibo()" id="btn-fibo" class="px-2 py-1 rounded border border-[#232B3B] bg-[#0E131D] text-slate-400">Fibo M1 20/50/80</button>
+              <button onclick="toggleOsc('macd')" id="btn-macd" class="px-2 py-1 rounded border border-[#232B3B] bg-[#0E131D]">Mostrar MACD</button>
+              <button onclick="toggleOsc('stoch')" id="btn-stoch" class="px-2 py-1 rounded border border-[#232B3B] bg-[#0E131D]">Ocultar Estocástico</button>
+              <button onclick="toggleVoice()" id="btn-voice" class="px-2 py-1 rounded border border-emerald-500/50 bg-emerald-950/40 text-emerald-300">Voz Ativa</button>
+            </div>
+          </div>
+          <div id="chart-container" class="w-full h-[360px]"></div>
+          <div id="fibo-strip" class="text-[11px] font-mono text-slate-400 border-t border-[#232B3B] pt-2"></div>
+          <div id="macd-container" class="w-full h-[90px] hidden"></div>
+          <div id="stoch-container" class="w-full h-[90px]"></div>
+        </div>
+        <div class="lg:col-span-4 space-y-4">
+          <div id="superdom-panel" class="bg-[#121721] border border-[#232B3B] rounded-lg p-3 text-xs font-mono"></div>
+          <div id="levels-panel" class="bg-[#121721] border border-[#232B3B] rounded-lg p-4 space-y-2 text-xs font-mono"></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-agenda" class="hidden bg-[#121721] border border-[#232B3B] rounded-lg p-4">
+      <h2 class="text-sm font-semibold mb-3">Agenda Econômica Brasil & EUA (BRT)</h2>
+      <div id="calendar-list" class="space-y-2 text-xs"></div>
+    </section>
+
+    <section id="tab-matriz" class="hidden bg-[#121721] border border-[#232B3B] rounded-lg p-4 text-xs space-y-2">
+      <h2 class="text-sm font-semibold mb-2">Matriz de Leitura Institucional</h2>
+      <p>Europa (Euro Stoxx / DAX): Correlação inversa ao WDO (verde = tende a derrubar WDO). USD/MXN: Correlação direta máxima.</p>
+      <p>Gatilho de Reversão exige confluência em ±1σ / ±1.5σ + Rompimento Bollinger (20,2) + Perda de momentum MACD/Estocástico + Volume/SuperDOM.</p>
+    </section>
+  </main>
+
+  <script>
+    let activeTf = 'M1';
+    let showMacd = false;
+    let showStoch = true;
+    let showFibo = false;
+    let voiceEnabled = true;
+    let lastSpoken = null;
+
+    function showTab(name) {
+      ['painel', 'agenda', 'matriz'].forEach(t => {
+        document.getElementById('tab-' + t).classList.toggle('hidden', t !== name);
+      });
+    }
+    function setTf(tf) {
+      activeTf = tf;
+      loadState(false);
+    }
+    function toggleOsc(which) {
+      if (which === 'macd') showMacd = !showMacd;
+      if (which === 'stoch') showStoch = !showStoch;
+      loadState(false);
+    }
+    function toggleFibo() {
+      showFibo = !showFibo;
+      loadState(false);
+    }
+    function toggleVoice() {
+      voiceEnabled = !voiceEnabled;
+      document.getElementById('btn-voice').textContent = voiceEnabled ? 'Voz Ativa' : 'Voz Muda';
+    }
+    function speakAlert(side, price) {
+      if (!voiceEnabled || !('speechSynthesis' in window)) return;
+      const msg = new SpeechSynthesisUtterance((side === 'COMPRA' ? 'Compra agora' : 'Venda agora') + (price ? ' em ' + price.toFixed(1) + ' pontos' : ''));
+      msg.lang = 'pt-BR';
+      window.speechSynthesis.cancel();
+      window.speechSynthesis.speak(msg);
+    }
+
+    async function loadState(refresh = false) {
+      const res = await fetch(`/api/terminal-state?tf=${activeTf}${refresh ? '&refresh=1' : ''}`);
+      const data = await res.json();
+
+      document.getElementById('tf-buttons').innerHTML = ['M1','M5','M15','H1','H4','D1'].map(tf =>
+        `<button onclick="setTf('${tf}')" class="px-2 py-1 rounded font-mono ${tf === activeTf ? 'bg-amber-500 text-slate-950 font-bold' : 'bg-[#0E131D] text-slate-400'}">${tf}</button>`
+      ).join('');
+      document.getElementById('btn-fibo').className = showFibo
+        ? 'px-2 py-1 rounded border border-amber-500/60 bg-slate-800 text-amber-300'
+        : 'px-2 py-1 rounded border border-[#232B3B] bg-[#0E131D] text-slate-400';
+      document.getElementById('btn-macd').textContent = showMacd ? 'Ocultar MACD' : 'Mostrar MACD';
+      document.getElementById('btn-stoch').textContent = showStoch ? 'Ocultar Estocástico' : 'Mostrar Estocástico';
+      document.getElementById('macd-container').classList.toggle('hidden', !showMacd);
+      document.getElementById('stoch-container').classList.toggle('hidden', !showStoch);
+
+      document.getElementById('ticker-tape').innerHTML = data.quotes.map(q =>
+        `<span><b class="text-slate-400">${q.label}</b> ${q.price} <span class="${q.changePct >= 0 ? 'text-emerald-400' : 'text-red-400'}">${q.changePct >= 0 ? '+' : ''}${q.changePct}%</span></span>`
+      ).join('');
+
+      const lb = document.getElementById('lockout-banner');
+      if (data.lockout.active) {
+        lb.classList.remove('hidden');
+        lb.textContent = 'BLOQUEIO DE REVERSÃO: ' + data.lockout.reason;
+      } else {
+        lb.classList.add('hidden');
+      }
+
+      const d = data.diagnostic;
+      const euCls = d.europaDeltaPct >= 0 ? 'text-emerald-400' : 'text-red-400';
+      const mxnCls = d.usdMxnDeltaPct >= 0 ? 'text-emerald-400' : 'text-red-400';
+      document.getElementById('diagnostic-box').innerHTML = `
+        <div><div class="text-xs text-slate-400">${data.brtClock}</div><div class="text-base font-bold text-amber-300">${d.vies} (Score ${d.score})</div></div>
+        <div class="text-xs font-mono">
+          Europa: <span class="${euCls}">${d.europaDeltaPct >= 0 ? '+' : ''}${d.europaDeltaPct}%</span> ·
+          USD/MXN: <span class="${mxnCls}">${d.usdMxnDeltaPct >= 0 ? '+' : ''}${d.usdMxnDeltaPct}%</span> ·
+          Justo FRP0: <span class="text-amber-300">${data.paridade.precoJustoFrp0}</span>
+        </div>
+      `;
+
+      const dom = data.technicals.superDom;
+      if (dom) {
+        document.getElementById('superdom-panel').innerHTML = `
+          <div class="font-sans font-semibold text-sm mb-1 flex justify-between"><span>SuperDOM & VAP</span><span class="text-amber-300">Vol ${dom.volumeRatio20}x</span></div>
+          <div class="text-[11px] text-slate-400 mb-2">${dom.summary}</div>
+          <div class="max-h-[210px] overflow-y-auto divide-y divide-[#1A202E]">
+            ${dom.rows.map(r => `
+              <div class="grid grid-cols-4 py-0.5 ${r.isLastPrice ? 'bg-amber-500/15' : ''}">
+                <span class="text-emerald-400 text-right pr-2">${r.bidQty || '—'}</span>
+                <span class="text-center ${r.isLastPrice ? 'text-amber-300 font-bold' : 'text-slate-200'}">${r.price.toFixed(1)}</span>
+                <span class="text-red-400 pl-2">${r.askQty || '—'}</span>
+                <span class="text-right text-slate-400">${r.vapVolume}</span>
+              </div>
+            `).join('')}
+          </div>
+        `;
+      }
+
+      const lp = document.getElementById('levels-panel');
+      const rows = [
+        ['Máxima Extrema (+1.5σ)', data.sigma.maximaExtrema15, 'text-red-400'],
+        ['Máxima Provável (+1σ)', data.sigma.maximaProvavel10, 'text-red-300'],
+        ['Preço Justo Paridade', data.paridade.precoJustoParidade, 'text-amber-300'],
+        ['Mínima Provável (-1σ)', data.sigma.minimaProvavel10, 'text-emerald-300'],
+        ['Mínima Extrema (-1.5σ)', data.sigma.minimaExtrema15, 'text-emerald-400'],
+      ];
+      lp.innerHTML = '<div class="font-sans font-semibold text-sm mb-2">Níveis-Chave</div>' + rows.map(([lbl, val, cls]) =>
+        `<div class="flex justify-between py-1 border-b border-[#1A202E]"><span>${lbl}</span><span class="${cls}">${Number(val).toFixed(1)}</span></div>`
+      ).join('');
+
+      document.getElementById('calendar-list').innerHTML = data.calendar.map(ev =>
+        `<div class="flex justify-between py-2 border-b border-[#1A202E]"><span><b>${ev.timeBrt}</b> · ${ev.country} · ${ev.title}</span><span class="font-mono">${ev.impact}</span></div>`
+      ).join('');
+
+      const tMap = new Map((data.technicals.triggerCandles || []).map(t => [t.time, t.side]));
+      const container = document.getElementById('chart-container');
+      container.innerHTML = '';
+      const chart = LightweightCharts.createChart(container, {
+        layout: { background: { color: '#0E131D' }, textColor: '#94A3B8' },
+        grid: { vertLines: { color: '#171F2E' }, horzLines: { color: '#171F2E' } },
+        timeScale: { timeVisible: true }
+      });
+      const cs = chart.addCandlestickSeries({ upColor: '#10B981', downColor: '#EF4444', borderVisible: false });
+      cs.setData(data.candles.map(c => {
+        const s = tMap.get(c.time);
+        if (s === 'COMPRA') return { ...c, color: '#06B6D4', borderColor: '#22D3EE', wickColor: '#22D3EE' };
+        if (s === 'VENDA') return { ...c, color: '#EC4899', borderColor: '#F472B6', wickColor: '#F472B6' };
+        return c;
+      }));
+      cs.createPriceLine({ price: data.sigma.maximaExtrema15, color: '#EF4444', title: '+1.5σ' });
+      cs.createPriceLine({ price: data.sigma.maximaProvavel10, color: '#F87171', title: '+1σ' });
+      cs.createPriceLine({ price: data.paridade.precoJustoParidade, color: '#F59E0B', title: 'Justo' });
+      cs.createPriceLine({ price: data.sigma.minimaProvavel10, color: '#34D399', title: '-1σ' });
+      cs.createPriceLine({ price: data.sigma.minimaExtrema15, color: '#10B981', title: '-1.5σ' });
+      const f = data.technicals.fibo;
+      if (showFibo && f && f.active) {
+        cs.createPriceLine({ price: f.level0, color: '#94A3B8', title: 'Fibo 0% (M1)' });
+        cs.createPriceLine({ price: f.level20, color: f.triggerZone === '20%' ? '#F59E0B' : '#A78BFA', title: 'Fibo 20% (M1)' });
+        cs.createPriceLine({ price: f.level50, color: '#C084FC', title: 'Fibo 50% (M1)' });
+        cs.createPriceLine({ price: f.level80, color: f.triggerZone === '80%' ? '#F59E0B' : '#A78BFA', title: 'Fibo 80% (M1)' });
+        cs.createPriceLine({ price: f.level100, color: '#94A3B8', title: 'Fibo 100% (M1)' });
+      }
+      document.getElementById('fibo-strip').innerHTML = f && f.active
+        ? `Fibo M1 (${f.direction} · ${f.legPoints.toFixed(1)} pts): 20%=<b class="text-amber-300">${f.level20.toFixed(1)}</b> · 50%=${f.level50.toFixed(1)} · 80%=<b class="text-amber-300">${f.level80.toFixed(1)}</b> · ${f.statusReason}`
+        : (f ? f.statusReason : '');
+      chart.timeScale().fitContent();
+
+      if (showMacd) {
+        const mc = document.getElementById('macd-container');
+        mc.innerHTML = '';
+        const mChart = LightweightCharts.createChart(mc, { layout: { background: { color: '#0E131D' }, textColor: '#94A3B8' }, timeScale: { visible: false } });
+        mChart.addHistogramSeries().setData(data.technicals.macd.map(m => ({ time: m.time, value: m.histogram, color: m.histogram >= 0 ? '#10B981' : '#EF4444' })));
+        mChart.timeScale().fitContent();
+      }
+      if (showStoch) {
+        const sc = document.getElementById('stoch-container');
+        sc.innerHTML = '';
+        const sChart = LightweightCharts.createChart(sc, { layout: { background: { color: '#0E131D' }, textColor: '#94A3B8' }, timeScale: { visible: false } });
+        sChart.addLineSeries({ color: '#22D3EE', lineWidth: 1 }).setData(data.technicals.stochastic.map(s => ({ time: s.time, value: s.k })));
+        sChart.timeScale().fitContent();
+      }
+
+      const rev = data.technicals.reversal;
+      if (rev && rev.active && rev.time) {
+        const k = rev.time + '-' + rev.type;
+        if (lastSpoken !== k) {
+          lastSpoken = k;
+          speakAlert(rev.type === 'REVERSAO_FUNDO' ? 'COMPRA' : 'VENDA', rev.price);
+        }
+      }
+      scheduleNextPoll(data.b3Bridge && data.b3Bridge.wdoLast !== null ? 2000 : 30000);
+    }
+    let pollTimer = null;
+    function scheduleNextPoll(ms) {
+      if (pollTimer) clearTimeout(pollTimer);
+      pollTimer = setTimeout(() => loadState(false), ms);
+    }
+    loadState();
+  </script>
+</body>
+</html>

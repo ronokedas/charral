@@ -1,0 +1,6 @@
+{
+  "name": "WDO Quant Terminal — Inteligência Macro B3",
+  "description": "Terminal quantitativo institucional e macroeconômico para Dólar Futuro (WDO/DOL) na B3 com motor de paridade PTAX, extremos, travas VTC, curva DI, gráfico 5m e pacote Docker FastAPI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

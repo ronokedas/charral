@@ -1,0 +1,10 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+*.mp4
+public/assets/aistudio/video_comprimido_b9a03439.mp4

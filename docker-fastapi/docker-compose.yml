@@ -1,0 +1,13 @@
+services:
+  wdo-quant-terminal:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: wdo-quant-terminal
+    ports:
+      - "8000:8000"
+    environment:
+      - TZ=America/Sao_Paulo
+      - PYTHONUNBUFFERED=1
+      - BRIDGE_TOKEN=${BRIDGE_TOKEN:-}
+    restart: unless-stopped
